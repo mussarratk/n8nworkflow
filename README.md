@@ -20,16 +20,20 @@ Databricks organizes ingestion into two broad categories:
 Category	Description	Examples
 Standard Connectors	Native, built-in Spark readers — mature, widely used, minimal setup overhead	File upload, File connector (cloud storage), Autoloader
 Managed / Partner Connectors	Higher-abstraction connectors (e.g., Lakeflow Connect) that reduce hand-written code for common source systems	SaaS/DB connectors (mentioned conceptually as the "less code" path)
+
 > \*\*Key point:\*\* It's not "either/or" — production data platforms use \*\*both\*\* depending on the source. This is referred to as a \*\*late-binding / hybrid connectivity strategy\*\*.
+> 
 2.3 Standard Connector — File Upload
 Local file upload: Drag-and-drop a file directly into a Unity Catalog Volume or table via the UI.
 Databricks silently uses the same underlying connector as the cloud file connector — the distinction between "local file upload" and "file connector" is really just where the source bytes physically live (your machine vs. cloud storage), not a different ingestion mechanism.
+
 2.4 Standard Connector — File Connector (Cloud Storage)
 Reads directly from a cloud object store (Azure Data Lake Storage / ADLS Gen2, S3, GCS) via a Unity Catalog External Location, which maps a storage credential to a specific container/path.
 Core API: `spark.read.format(<file\_type>).option(...).load(<path>)`
 Supports common formats: CSV, JSON, Parquet, etc.
 Common options: `header`, `inferSchema`, `multiLine` (needed for nested/pretty-printed JSON).
 `COPY INTO` is the incremental-friendly cousin of a plain `read` — it automatically tracks which files have already been loaded (idempotent/exactly-once at the file level) so re-running the same job doesn't duplicate data. This is Databricks' lightweight alternative to Autoloader for simpler, lower-frequency batch loads.
+
 2.5 Unity Catalog Volumes
 A Volume is a governance abstraction ("wrapper layer") on top of raw files/directories in a data lake, registered inside Unity Catalog (`catalog.schema.volume\_name`).
 Why Volumes instead of Tables?
@@ -38,10 +42,12 @@ Volumes → unstructured/semi-structured data: images, videos, arbitrary files, 
 Two types:
 Managed Volume: underlying storage lives in the Unity Catalog metastore-managed container — Databricks owns the location.
 External Volume: underlying storage lives in a location you specify (e.g., an existing ADLS folder), registered against an Unity Catalog External Location. This effectively "converts" an existing data lake folder into a governed Volume without moving any data.
+
 Access pattern (note the special `/Volumes/` path format):
 SQL: `SELECT \* FROM read\_files('/Volumes/<catalog>/<schema>/<volume>/<path>/file.csv')`
 PySpark: `spark.read.format("csv").option("header", True).load("/Volumes/<catalog>/<schema>/<volume>/<path>/")`
 Volumes are not a direct ingestion mechanism by themselves — they're a governance/indirection layer: the data physically stays where it is, but Databricks can now track lineage, permissions, and discovery over it ("indirect ingestion" / access-based governance rather than data movement).
+
 2.6 API-Based Ingestion
 Common pattern for pulling data from third-party/SaaS/cloud-hosted databases that don't allow direct DB connections (security boundary) — the provider exposes a REST API ("middleman") instead.
 HTTP methods: `GET` (read), `POST` (write/auth), `PUT`, `DELETE` — most public read-only APIs need only `GET`.
@@ -49,6 +55,7 @@ Auth in production: headers/tokens supplied by the source system owner (not some
 Workflow: `GET` request → parse JSON response → normalize/flatten the relevant array → build a Spark DataFrame → write to a table (or just to a Volume/data lake path if no table is needed yet).
 Write modes worth knowing: `overwrite`, `append`, `ignore` (silently skip if data/table already exists — no error, no write), `errorifexists`.
 `.save()` vs `.saveAsTable()`: `.save()` writes files to a path with no catalog object created; `.saveAsTable()` registers a queryable table.
+
 2.7 Autoloader — The Deep Dive (core topic of this lesson)
 Autoloader is a managed service built on top of Spark Structured Streaming, purpose-built for incremental, scalable file ingestion.
 Spark Structured Streaming primer:
@@ -56,12 +63,14 @@ Treats an incoming data source as an unbounded, continuously appending table.
 Processes data in micro-batches (small batches every few seconds/ms) rather than one huge daily batch — hence "streaming," even though under the hood it's still batch processing, just at very fine granularity.
 Newer Spark versions also support a true continuous processing mode (not just micro-batch), though micro-batch remains the industry standard.
 Code-wise, streaming and batch reads are almost identical — the key difference is `spark.readStream` instead of `spark.read`.
-Why Autoloader over raw Structured Streaming?
+
+- Why Autoloader over raw Structured Streaming?
 Autoloader adds production-grade features on top of vanilla structured streaming:
 Automatic, scalable incremental file discovery (no need to hand-roll "which files are new" logic).
 Built-in schema inference and schema evolution handling.
 Same mental model — swap `readStream` + `format("cloudFiles")` in for your existing stream code; minimal rewrite.
-Autoloader Architecture (the most testable concept in this lesson):
+
+- Autoloader Architecture (the most testable concept in this lesson):
 Source — new files land in a cloud storage directory.
 Schema Inference — Autoloader inspects new files and infers a schema, persisting it to an `\_schemas` folder (schema location) — so it doesn't need to re-infer on every run.
 Checkpoint Location — tracks streaming progress and state; contains:
@@ -69,7 +78,9 @@ RocksDB folder — an embedded key-value store holding file-level processing met
 `offsets` — tracks stream progress/offsets (especially relevant for sources like Kafka).
 `sources` — internal bookkeeping Databricks manages; not meant to be manually edited.
 Destination — the target Delta table/location where processed files are written.
-Processing flow:
+
+
+- Processing flow:
 New file arrives → Autoloader checks RocksDB metadata → if unprocessed, ingest the file → write to destination → update RocksDB entry (marks file "processed") → update `\_schemas` only if the incoming schema changed.
 If a file arrives with a different schema than the cached one, the streaming query fails with `UnknownFieldException` (schema mismatch) — Autoloader does not re-check the schema file on every micro-batch (too expensive), so it fails fast instead.
 Fix: simply restart the query. On restart, Autoloader re-reads (refreshes) the schema from the `\_schemas` location and resumes processing from where it left off (thanks to checkpoint/RocksDB state).
